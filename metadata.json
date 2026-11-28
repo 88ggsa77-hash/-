@@ -1,0 +1,6 @@
+{
+  "name": "صدى (Sada)",
+  "description": "مشغل موسيقى محلي متطور بتصميم الزجاج السائل (Liquid Glass) مع دعم صيغة OPUS وقوائم التشغيل وكلمات الأغاني المتزامنة والتشغيل في الخلفية.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

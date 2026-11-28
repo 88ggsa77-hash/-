@@ -1,0 +1,309 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="theme-color" content="#07090e" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <title>صدى — مشغل الموسيقى الزجاجي</title>
+  <link rel="manifest" href="./manifest.json" />
+  <link rel="icon" type="image/png" href="./icon-192.png" />
+  <link rel="apple-touch-icon" href="./icon-192.png" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Cairo:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="./style.css" />
+  <script type="module" src="https://liquidglass.dev/lib/components.js"></script>
+</head>
+<body class="dark-theme">
+  <!-- Main Liquid Glass Backdrop Stage -->
+  <div id="app-shell" class="app-shell" data-lg-backdrop="img">
+    <img id="dynamic-backdrop-img" class="backdrop-img" src="./icon-512.png" alt="" aria-hidden="true" />
+    <div class="backdrop-ambient" aria-hidden="true"></div>
+
+    <!-- Top Glass Header -->
+    <header class="top-header">
+      <div class="brand-cluster">
+        <div class="brand-badge">
+          <img src="./icon-192.png" alt="شعار صدى" class="brand-logo" />
+        </div>
+        <div class="brand-text">
+          <h1 class="brand-title">صدى</h1>
+          <span id="library-summary" class="brand-subtitle">جارٍ تحميل المكتبة...</span>
+        </div>
+      </div>
+      <div class="header-actions">
+        <lg-button id="notif-perm-btn" class="icon-only-btn" title="إشعارات الخلفية" aria-label="تفعيل إشعارات الخلفية">
+          <span class="btn-inner" id="notif-icon-slot"></span>
+        </lg-button>
+        <lg-button id="import-audio-btn" tone="tinted" class="import-cta">
+          <span class="btn-inner">
+            <svg viewBox="0 0 24 24" class="ui-icon" aria-hidden="true"><path d="M12 3v12m0 0l-4-4m4 4l4-4M4 17v2a2 2 0 002 2h12a2 2 0 002-2v-2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            <span>استيراد</span>
+          </span>
+        </lg-button>
+      </div>
+    </header>
+
+    <!-- Main Content Viewport -->
+    <main class="main-viewport" id="main-viewport">
+      <!-- View 1: Library -->
+      <section id="view-library" class="tab-view active" aria-label="المكتبة">
+        <div class="segmented-scroller">
+          <lg-segmented id="library-segmented" value="all" label="تصنيف المكتبة">
+            <button value="all">الكل</button>
+            <button value="albums">الألبومات</button>
+            <button value="artists">الفنانون</button>
+            <button value="folders">المجلدات</button>
+            <button value="favorites">المفضلة</button>
+          </lg-segmented>
+        </div>
+
+        <div id="library-drill-bar" class="drill-bar hidden">
+          <lg-button id="drill-back-btn" class="pill-sm">
+            <span class="btn-inner">
+              <svg viewBox="0 0 24 24" class="ui-icon" aria-hidden="true"><path d="M9 18l6-6-6-6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              <span>رجوع</span>
+            </span>
+          </lg-button>
+          <span id="drill-title" class="drill-title"></span>
+          <lg-button id="drill-play-all-btn" tone="tinted" class="pill-sm">تشغيل الكل</lg-button>
+        </div>
+
+        <div id="library-content" class="content-flow"></div>
+      </section>
+
+      <!-- View 2: Playlists & Playing Queue -->
+      <section id="view-playlists" class="tab-view" aria-label="قوائم التشغيل">
+        <div class="section-header-row">
+          <div>
+            <h2 class="section-heading">قائمة الانتظار الحالية</h2>
+            <p class="section-hint">اسحب المقاطع لإعادة ترتيب التشغيل الفوري</p>
+          </div>
+          <lg-button id="clear-queue-btn" class="pill-sm">تفريغ</lg-button>
+        </div>
+        <div id="queue-list-main" class="glass-panel queue-panel"></div>
+
+        <div class="section-header-row playlists-header">
+          <div>
+            <h2 class="section-heading">قوائم التشغيل المخصصة</h2>
+            <p class="section-hint">مجموعاتك المحلية المحفوظة</p>
+          </div>
+          <lg-button id="new-playlist-btn" tone="tinted" class="pill-sm">
+            <span class="btn-inner">
+              <svg viewBox="0 0 24 24" class="ui-icon" aria-hidden="true"><path d="M12 5v14M5 12h14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+              <span>قائمة جديدة</span>
+            </span>
+          </lg-button>
+        </div>
+
+        <div id="playlist-drill-bar" class="drill-bar hidden">
+          <lg-button id="playlist-back-btn" class="pill-sm">رجوع</lg-button>
+          <span id="playlist-drill-title" class="drill-title"></span>
+          <lg-button id="playlist-play-all-btn" tone="tinted" class="pill-sm">تشغيل القائمة</lg-button>
+        </div>
+        <div id="playlists-content" class="content-flow"></div>
+      </section>
+
+      <!-- View 3: Instant Search -->
+      <section id="view-search" class="tab-view" aria-label="البحث">
+        <div class="search-box-glass">
+          <svg viewBox="0 0 24 24" class="search-icon" aria-hidden="true">
+            <circle cx="11" cy="11" r="7" fill="none" stroke="currentColor" stroke-width="2"/>
+            <path d="M20 20l-3.5-3.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+          </svg>
+          <input
+            id="search-input"
+            type="search"
+            class="search-input"
+            placeholder="ابحث عن أغنية، ألبوم، فنان، أو مجلد..."
+            autocomplete="off"
+          />
+          <lg-button id="search-clear-btn" class="icon-only-btn hidden" aria-label="مسح البحث">
+            <svg viewBox="0 0 24 24" class="ui-icon" aria-hidden="true"><path d="M18 6L6 18M6 6l12 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+          </lg-button>
+        </div>
+        <div id="search-results" class="content-flow"></div>
+      </section>
+    </main>
+
+    <!-- Floating Mini-Player + Bottom Liquid Glass Navbar Dock -->
+    <div class="bottom-dock" data-lg-backdrop="img">
+      <div id="mini-player" class="mini-player hidden" role="button" tabindex="0" aria-label="فتح شاشة التشغيل الكاملة">
+        <div class="mini-progress-track">
+          <div id="mini-progress-fill" class="mini-progress-fill"></div>
+        </div>
+        <div class="mini-player-inner">
+          <img id="mini-cover" class="mini-cover" src="./icon-192.png" alt="غلاف الأغنية" />
+          <div class="mini-meta">
+            <div id="mini-title" class="mini-title">اختر مقطوعة للتشغيل</div>
+            <div id="mini-artist" class="mini-artist">صدى</div>
+          </div>
+          <div class="mini-controls" id="mini-controls-stop">
+            <lg-button id="mini-fav-btn" class="icon-only-btn" aria-label="المفضلة"></lg-button>
+            <lg-button id="mini-play-btn" tone="tinted" class="icon-only-btn" aria-label="تشغيل أو إيقاف"></lg-button>
+            <lg-button id="mini-next-btn" class="icon-only-btn" aria-label="الأغنية التالية"></lg-button>
+          </div>
+        </div>
+      </div>
+
+      <nav class="navbar-wrap" aria-label="التنقل الرئيسي">
+        <lg-navbar id="main-navbar">
+          <button type="button" data-tab="library" aria-current="page">
+            <span class="nav-item-inner">
+              <svg viewBox="0 0 24 24" class="nav-icon" aria-hidden="true"><path d="M9 18V5l12-2v13M9 18a3 3 0 11-6 0 3 3 0 016 0zm12-2a3 3 0 11-6 0 3 3 0 016 0z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              <span>المكتبة</span>
+            </span>
+          </button>
+          <button type="button" data-tab="playlists">
+            <span class="nav-item-inner">
+              <svg viewBox="0 0 24 24" class="nav-icon" aria-hidden="true"><path d="M4 6h16M4 12h10M4 18h7m7-4v6m0 0l-2.5-2.5M18 20l2.5-2.5" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              <span>القوائم</span>
+            </span>
+          </button>
+          <button type="button" data-tab="search">
+            <span class="nav-item-inner">
+              <svg viewBox="0 0 24 24" class="nav-icon" aria-hidden="true"><circle cx="11" cy="11" r="7" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="M20 20l-3.5-3.5" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/></svg>
+              <span>البحث</span>
+            </span>
+          </button>
+        </lg-navbar>
+      </nav>
+    </div>
+
+    <!-- Full-Screen Liquid Glass Player Overlay -->
+    <section id="full-player" class="full-player" data-lg-backdrop="img" aria-hidden="true" aria-label="شاشة التشغيل الكاملة">
+      <img id="player-backdrop-img" class="backdrop-img" src="./icon-512.png" alt="" aria-hidden="true" />
+      <div class="backdrop-ambient player-ambient" aria-hidden="true"></div>
+
+      <div class="full-player-shell">
+        <!-- Player Top Bar -->
+        <div class="player-top-bar">
+          <lg-button id="collapse-player-btn" class="icon-only-btn" aria-label="تصغير المشغل">
+            <svg viewBox="0 0 24 24" class="ui-icon" aria-hidden="true"><path d="M6 9l6 6 6-6" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </lg-button>
+
+          <div class="player-header-pill">
+            <span class="format-badge" id="player-format-badge">OPUS</span>
+            <span class="player-source-label" id="player-album-top">قيد التشغيل</span>
+          </div>
+
+          <div class="player-top-actions">
+            <lg-button id="attach-lrc-btn" class="icon-only-btn" title="إرفاق كلمات LRC" aria-label="إرفاق كلمات الأغنية">
+              <svg viewBox="0 0 24 24" class="ui-icon" aria-hidden="true"><path d="M4 6h16M4 12h12M4 18h8m7-3v6m-3-3h6" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/></svg>
+            </lg-button>
+            <lg-button id="player-fav-btn" class="icon-only-btn" aria-label="إضافة للمفضلة"></lg-button>
+          </div>
+        </div>
+
+        <!-- Mode Switcher: Cover / Synced Lyrics / Queue -->
+        <div class="player-mode-wrap">
+          <lg-segmented id="player-segmented" value="cover" label="أوضاع المشغل">
+            <button value="cover">الغلاف</button>
+            <button value="lyrics">الكلمات</button>
+            <button value="queue">الانتظار</button>
+          </lg-segmented>
+        </div>
+
+        <!-- Center Stage Panels -->
+        <div class="player-stage">
+          <!-- Panel A: Cover Art (Circular / Square Toggle + Audio Visualizer) -->
+          <div id="stage-cover" class="stage-panel active">
+            <div class="artwork-orbit-wrap">
+              <canvas id="visualizer-canvas" class="visualizer-canvas" width="360" height="360" aria-hidden="true"></canvas>
+              <div id="artwork-frame" class="artwork-frame shape-square">
+                <img id="full-cover-img" class="full-cover-img" src="./icon-512.png" alt="غلاف الألبوم" />
+                <div class="vinyl-spindle" aria-hidden="true"></div>
+              </div>
+              <lg-button id="toggle-art-shape-btn" class="shape-toggle-chip" title="تبديل شكل الغلاف">دائري / مربع</lg-button>
+            </div>
+          </div>
+
+          <!-- Panel B: Synchronized LRC Lyrics -->
+          <div id="stage-lyrics" class="stage-panel">
+            <div id="lyrics-container" class="lyrics-container"></div>
+          </div>
+
+          <!-- Panel C: Live Drag-and-Drop Queue -->
+          <div id="stage-queue" class="stage-panel">
+            <div id="queue-list-player" class="queue-player-list"></div>
+          </div>
+        </div>
+
+        <!-- Track Title & Artist Info -->
+        <div class="player-track-meta">
+          <div class="player-track-texts">
+            <h2 id="full-title" class="full-title">صدى الفجر</h2>
+            <p id="full-artist" class="full-artist">فرقة صدى الصوتية</p>
+          </div>
+          <lg-button id="add-to-playlist-player-btn" class="icon-only-btn" title="إضافة إلى قائمة تشغيل" aria-label="إضافة إلى قائمة تشغيل">
+            <svg viewBox="0 0 24 24" class="ui-icon" aria-hidden="true"><path d="M12 5v14M5 12h14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+          </lg-button>
+        </div>
+
+        <!-- Seekbar (LTR scrubbed for accurate pointer tracking) -->
+        <div class="seek-section" dir="ltr">
+          <lg-slider id="seek-slider" min="0" max="1000" step="1" value="0" label="شريط التقدم"></lg-slider>
+          <div class="time-row">
+            <span id="time-current" class="tabular-time">00:00</span>
+            <span id="time-duration" class="tabular-time">00:00</span>
+          </div>
+        </div>
+
+        <!-- Primary Transport Controls -->
+        <div class="transport-row">
+          <lg-button id="shuffle-btn" class="icon-only-btn" aria-label="تشغيل عشوائي"></lg-button>
+          <lg-button id="prev-btn" class="transport-btn" aria-label="الأغنية السابقة">
+            <svg viewBox="0 0 24 24" class="transport-icon" aria-hidden="true"><path d="M5 5v14M19 6l-9 6 9 6V6z" fill="currentColor"/></svg>
+          </lg-button>
+          <lg-button id="play-pause-btn" tone="tinted" class="play-hero-btn" aria-label="تشغيل أو إيقاف"></lg-button>
+          <lg-button id="next-btn" class="transport-btn" aria-label="الأغنية التالية">
+            <svg viewBox="0 0 24 24" class="transport-icon" aria-hidden="true"><path d="M19 5v14M5 6l9 6-9 6V6z" fill="currentColor"/></svg>
+          </lg-button>
+          <lg-button id="repeat-btn" class="icon-only-btn" aria-label="تكرار"></lg-button>
+        </div>
+
+        <!-- Secondary Utility Strip: Playback Speed & Volume -->
+        <div class="utility-row">
+          <lg-button id="speed-btn" class="speed-pill" aria-label="سرعة التشغيل">1x</lg-button>
+          <div class="volume-wrap" dir="ltr">
+            <svg viewBox="0 0 24 24" class="vol-icon" aria-hidden="true"><path d="M11 5L6 9H2v6h4l5 4V5zm4.5 3.5a5 5 0 010 7m2.8-9.8a9 9 0 010 12.6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            <lg-slider id="volume-slider" min="0" max="100" step="1" value="100" label="مستوى الصوت"></lg-slider>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Glass Modals -->
+    <div id="modal-overlay" class="modal-overlay hidden" role="dialog" aria-modal="true">
+      <div class="modal-glass-card">
+        <div class="modal-header">
+          <h3 id="modal-title" class="modal-title">عنوان</h3>
+          <lg-button id="modal-close-btn" class="icon-only-btn" aria-label="إغلاق">
+            <svg viewBox="0 0 24 24" class="ui-icon" aria-hidden="true"><path d="M18 6L6 18M6 6l12 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+          </lg-button>
+        </div>
+        <div id="modal-body" class="modal-body"></div>
+      </div>
+    </div>
+
+    <!-- Hidden File Inputs -->
+    <input
+      id="file-importer"
+      type="file"
+      multiple
+      accept=".opus,.mp3,.m4a,.wav,.ogg,.flac,.lrc,audio/*"
+      class="sr-only"
+    />
+    <input
+      id="lrc-importer"
+      type="file"
+      accept=".lrc,text/plain"
+      class="sr-only"
+    />
+  </div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>
