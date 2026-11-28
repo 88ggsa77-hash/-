@@ -30,9 +30,10 @@ self.addEventListener('fetch', (event) => {
 
   const url = new URL(request.url);
 
-  // Cache Liquid Glass library & Google Fonts with stale-while-revalidate for offline PWA use
+  // Cache Liquid Glass library, SortableJS, and Google Fonts with stale-while-revalidate
   if (
     url.origin === 'https://liquidglass.dev' ||
+    url.origin === 'https://cdn.jsdelivr.net' ||
     url.origin === 'https://fonts.googleapis.com' ||
     url.origin === 'https://fonts.gstatic.com'
   ) {

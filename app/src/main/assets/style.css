@@ -227,21 +227,48 @@ lg-button.icon-only-btn {
 
 .tab-view {
   display: none;
-  animation: viewFadeIn 0.28s var(--ease-smooth);
+  opacity: 0;
+  transform: scale(0.985);
+  filter: blur(6px);
+  transition:
+    opacity 0.26s var(--ease-smooth),
+    transform 0.3s var(--spring),
+    filter 0.26s var(--ease-smooth);
+  will-change: opacity, transform, filter;
 }
 
 .tab-view.active {
   display: block;
+  opacity: 1;
+  transform: scale(1);
+  filter: blur(0);
+}
+
+.tab-view.is-entering {
+  display: block;
+  opacity: 0;
+  transform: scale(0.985);
+  filter: blur(6px);
+}
+
+.tab-view.is-leaving {
+  display: block;
+  opacity: 0;
+  transform: scale(0.985);
+  filter: blur(6px);
+  pointer-events: none;
 }
 
 @keyframes viewFadeIn {
   from {
     opacity: 0;
-    transform: translateY(8px);
+    transform: scale(0.985);
+    filter: blur(6px);
   }
   to {
     opacity: 1;
-    transform: translateY(0);
+    transform: scale(1);
+    filter: blur(0);
   }
 }
 
@@ -259,6 +286,21 @@ lg-button.icon-only-btn {
 .segmented-scroller lg-segmented {
   width: max-content;
   min-width: 100%;
+}
+
+.library-tools-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+
+.library-format-hint {
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
 }
 
 /* Drill-down Bar */
@@ -536,13 +578,34 @@ lg-button.icon-only-btn {
   border-color: rgba(var(--accent-rgb), 0.45);
 }
 
-.queue-item.dragging {
-  opacity: 0.88;
-  transform: scale(1.02);
-  background: rgba(var(--accent-rgb), 0.24);
-  border-color: var(--accent);
-  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.45);
+.queue-item.dragging,
+.sortable-chosen {
+  opacity: 0.94;
+  transform: scale(1.015);
+  background: rgba(var(--accent-rgb), 0.24) !important;
+  border-color: var(--accent) !important;
+  box-shadow: 0 14px 32px rgba(0, 0, 0, 0.5), 0 0 18px rgba(var(--accent-rgb), 0.28);
   z-index: 20;
+}
+
+.sortable-ghost {
+  opacity: 0.35;
+  border: 1.5px dashed var(--accent) !important;
+  background: rgba(var(--accent-rgb), 0.1) !important;
+}
+
+.sortable-drag {
+  box-shadow: 0 20px 44px rgba(0, 0, 0, 0.65);
+}
+
+.playlist-sortable-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.playlist-track-card {
+  touch-action: pan-y;
 }
 
 .queue-item.drag-over {
@@ -1060,12 +1123,32 @@ lg-button.icon-only-btn {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 14px;
+  gap: 10px;
 }
 
 .speed-pill {
-  min-width: 64px;
+  min-width: 58px;
   font-weight: 800;
+  font-variant-numeric: tabular-nums;
+}
+
+.sleep-pill {
+  min-width: 52px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.sleep-timer-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.sleep-timer-status {
+  margin: 0;
+  font-size: 0.88rem;
+  color: var(--text-secondary);
+  text-align: center;
   font-variant-numeric: tabular-nums;
 }
 

@@ -42,7 +42,8 @@ const ICONS = {
   plusQueue: `<svg viewBox="0 0 24 24" class="ui-icon" aria-hidden="true"><path d="M4 6h12M4 12h12M4 18h8m6-3v6m-3-3h6" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/></svg>`,
   drag: `<svg viewBox="0 0 24 24" class="ui-icon" aria-hidden="true"><path d="M9 6h.01M9 12h.01M9 18h.01M15 6h.01M15 12h.01M15 18h.01" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"/></svg>`,
   trash: `<svg viewBox="0 0 24 24" class="ui-icon" aria-hidden="true"><path d="M3 6h18M8 6V4h8v2m-9 0l1 14h8l1-14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
-  playlist: `<svg viewBox="0 0 24 24" class="ui-icon" aria-hidden="true"><path d="M9 18V5l12-2v13M9 18a3 3 0 11-6 0 3 3 0 016 0z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>`
+  playlist: `<svg viewBox="0 0 24 24" class="ui-icon" aria-hidden="true"><path d="M9 18V5l12-2v13M9 18a3 3 0 11-6 0 3 3 0 016 0z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
+  moon: `<svg viewBox="0 0 24 24" class="ui-icon" aria-hidden="true"><path d="M21 12.79A9 9 0 1111.21 3a7 7 0 009.79 9.79z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg>`
 };
 
 // ---------- App State ----------
@@ -66,12 +67,37 @@ const state = {
   currentLyrics: [],
   activeLyricIndex: -1,
   isSeeking: false,
-  searchQuery: ''
+  searchQuery: '',
+  sleepTimer: {
+    endTime: 0,
+    durationMinutes: 0,
+    intervalId: null
+  }
 };
+
+// Haptic vibration helper (Android native bridge + Web Vibration API)
+function triggerHaptic(kind = 'start') {
+  try {
+    if (window.SadaAndroid?.hapticTick) {
+      window.SadaAndroid.hapticTick(kind);
+    }
+  } catch {
+    // Ignore
+  }
+  try {
+    if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+      navigator.vibrate(kind === 'start' ? 14 : 18);
+    }
+  } catch {
+    // Ignore
+  }
+}
 
 // Object URL cache to prevent leaking memory
 const objectUrlCache = new Map();
 function getTrackAudioUrl(track) {
+  if (!track) return '';
+  if (track.streamUrl) return track.streamUrl;
   const key = `aud_${track.id}`;
   if (!objectUrlCache.has(key) && track.audioBlob) {
     objectUrlCache.set(key, URL.createObjectURL(track.audioBlob));
@@ -82,6 +108,7 @@ function getTrackAudioUrl(track) {
 function getTrackCoverUrl(track) {
   if (!track) return './icon-512.png';
   if (track.coverDataUrl) return track.coverDataUrl;
+  if (track.artUrl) return track.artUrl;
   const key = `cov_${track.id}`;
   if (!objectUrlCache.has(key) && track.coverBlob) {
     objectUrlCache.set(key, URL.createObjectURL(track.coverBlob));
@@ -735,6 +762,7 @@ const el = {
   notifPermBtn: document.getElementById('notif-perm-btn'),
   notifIconSlot: document.getElementById('notif-icon-slot'),
   importAudioBtn: document.getElementById('import-audio-btn'),
+  scanDeviceBtn: document.getElementById('scan-device-btn'),
   fileImporter: document.getElementById('file-importer'),
   lrcImporter: document.getElementById('lrc-importer'),
   mainNavbar: document.getElementById('main-navbar'),
@@ -792,6 +820,7 @@ const el = {
   nextBtn: document.getElementById('next-btn'),
   repeatBtn: document.getElementById('repeat-btn'),
   speedBtn: document.getElementById('speed-btn'),
+  sleepTimerBtn: document.getElementById('sleep-timer-btn'),
   volumeSlider: document.getElementById('volume-slider'),
   modalOverlay: document.getElementById('modal-overlay'),
   modalTitle: document.getElementById('modal-title'),
@@ -1410,8 +1439,44 @@ function renderLibrary() {
   container.appendChild(grid);
 }
 
-// ---------- Playing Queue with Pointer Drag-and-Drop Reordering ----------
+// ---------- SortableJS Drag-and-Drop Controller with Haptics ----------
+const sortableInstances = new WeakMap();
+
+function initSortableList(container, onReorder) {
+  const prev = sortableInstances.get(container);
+  if (prev && typeof prev.destroy === 'function') {
+    prev.destroy();
+    sortableInstances.delete(container);
+  }
+  if (typeof window.Sortable !== 'function') return;
+
+  const instance = window.Sortable.create(container, {
+    handle: '.drag-handle',
+    animation: 180,
+    touchStartThreshold: 4,
+    ghostClass: 'sortable-ghost',
+    chosenClass: 'sortable-chosen',
+    dragClass: 'sortable-drag',
+    onStart: () => {
+      triggerHaptic('start');
+    },
+    onEnd: async (evt) => {
+      triggerHaptic('end');
+      if (evt.oldIndex != null && evt.newIndex != null && evt.oldIndex !== evt.newIndex) {
+        await onReorder(evt.oldIndex, evt.newIndex);
+      }
+    }
+  });
+  sortableInstances.set(container, instance);
+}
+
+// ---------- Playing Queue with SortableJS Reordering ----------
 function renderQueue(container) {
+  const prevSortable = sortableInstances.get(container);
+  if (prevSortable && typeof prevSortable.destroy === 'function') {
+    prevSortable.destroy();
+    sortableInstances.delete(container);
+  }
   container.innerHTML = '';
   const validTracks = state.queueIds
     .map((id) => state.tracks.find((t) => t.id === id))
@@ -1431,7 +1496,7 @@ function renderQueue(container) {
     const isCurrent = track.id === state.currentTrackId;
     const item = document.createElement('div');
     item.className = `queue-item ${isCurrent ? 'is-current' : ''}`;
-    item.dataset.index = String(index);
+    item.dataset.id = track.id;
     item.innerHTML = `
       <span class="drag-handle" title="اسحب لإعادة الترتيب" aria-label="سحب لإعادة الترتيب">${ICONS.drag}</span>
       <img class="mini-cover" src="${getTrackCoverUrl(track)}" alt="" />
@@ -1449,64 +1514,28 @@ function renderQueue(container) {
 
     item.querySelector('.queue-remove-btn').addEventListener('click', async (e) => {
       e.stopPropagation();
-      state.queueIds.splice(index, 1);
+      const idx = state.queueIds.indexOf(track.id);
+      if (idx !== -1) state.queueIds.splice(idx, 1);
       await db.setMeta('queueIds', state.queueIds);
       renderQueue(el.queueListMain);
       renderQueue(el.queueListPlayer);
       notifyToast('تمت الإزالة من قائمة الانتظار', 'info');
     });
 
-    attachPointerReorder(item, item.querySelector('.drag-handle'), container, index);
     container.appendChild(item);
   });
-}
 
-function attachPointerReorder(itemEl, handleEl, listContainer, sourceIndex) {
-  handleEl.addEventListener('pointerdown', (startEvent) => {
-    startEvent.preventDefault();
-    handleEl.setPointerCapture(startEvent.pointerId);
-    itemEl.classList.add('dragging');
-    let targetIndex = sourceIndex;
-
-    const onMove = (moveEvent) => {
-      const items = [...listContainer.querySelectorAll('.queue-item')];
-      items.forEach((elItem) => elItem.classList.remove('drag-over'));
-      for (const candidate of items) {
-        const rect = candidate.getBoundingClientRect();
-        if (moveEvent.clientY >= rect.top && moveEvent.clientY <= rect.bottom) {
-          targetIndex = Number(candidate.dataset.index);
-          if (targetIndex !== sourceIndex) {
-            candidate.classList.add('drag-over');
-          }
-          break;
-        }
-      }
-    };
-
-    const onUp = async () => {
-      itemEl.classList.remove('dragging');
-      listContainer.querySelectorAll('.queue-item').forEach((n) => n.classList.remove('drag-over'));
-      handleEl.removeEventListener('pointermove', onMove);
-      handleEl.removeEventListener('pointerup', onUp);
-      handleEl.removeEventListener('pointercancel', onUp);
-
-      if (targetIndex !== sourceIndex && targetIndex >= 0 && targetIndex < state.queueIds.length) {
-        const [moved] = state.queueIds.splice(sourceIndex, 1);
-        state.queueIds.splice(targetIndex, 0, moved);
-        await db.setMeta('queueIds', state.queueIds);
-        renderQueue(el.queueListMain);
-        renderQueue(el.queueListPlayer);
-        notifyToast('تم تحديث ترتيب قائمة الانتظار', 'check');
-      }
-    };
-
-    handleEl.addEventListener('pointermove', onMove);
-    handleEl.addEventListener('pointerup', onUp);
-    handleEl.addEventListener('pointercancel', onUp);
+  initSortableList(container, async (oldIndex, newIndex) => {
+    const [moved] = state.queueIds.splice(oldIndex, 1);
+    state.queueIds.splice(newIndex, 0, moved);
+    await db.setMeta('queueIds', state.queueIds);
+    if (container !== el.queueListMain) renderQueue(el.queueListMain);
+    if (container !== el.queueListPlayer) renderQueue(el.queueListPlayer);
+    notifyToast('تم تحديث ترتيب قائمة الانتظار', 'check');
   });
 }
 
-// ---------- Playlists ----------
+// ---------- Playlists with SortableJS Reordering ----------
 function renderPlaylists() {
   renderQueue(el.queueListMain);
   const container = el.playlistsContent;
@@ -1543,21 +1572,50 @@ function renderPlaylists() {
       return;
     }
 
-    tracks.forEach((track, idx) => {
+    const hint = document.createElement('p');
+    hint.className = 'section-hint';
+    hint.textContent = 'اسحب من مقبض الترتيب لتغيير ترتيب الأغاني داخل القائمة';
+    container.appendChild(hint);
+
+    const sortableWrap = document.createElement('div');
+    sortableWrap.className = 'playlist-sortable-wrap';
+
+    tracks.forEach((track) => {
       const row = renderTrackRow(track, pl.trackIds);
+      row.classList.add('playlist-track-card');
+      row.dataset.id = track.id;
+
+      const handle = document.createElement('span');
+      handle.className = 'drag-handle';
+      handle.title = 'اسحب لإعادة الترتيب';
+      handle.setAttribute('aria-label', 'سحب لإعادة الترتيب');
+      handle.innerHTML = ICONS.drag;
+      handle.addEventListener('click', (e) => e.stopPropagation());
+      row.prepend(handle);
+
       const rmBtn = document.createElement('lg-button');
       rmBtn.className = 'icon-only-btn';
       rmBtn.setAttribute('aria-label', 'حذف من القائمة');
       rmBtn.innerHTML = ICONS.trash;
       rmBtn.addEventListener('click', async (e) => {
         e.stopPropagation();
-        pl.trackIds.splice(idx, 1);
+        const removeIdx = pl.trackIds.indexOf(track.id);
+        if (removeIdx !== -1) pl.trackIds.splice(removeIdx, 1);
         await db.putPlaylist(pl);
         renderPlaylists();
         notifyToast('تمت إزالة الأغنية من القائمة', 'info');
       });
       row.querySelector('.track-actions').appendChild(rmBtn);
-      container.appendChild(row);
+      sortableWrap.appendChild(row);
+    });
+
+    container.appendChild(sortableWrap);
+
+    initSortableList(sortableWrap, async (oldIndex, newIndex) => {
+      const [moved] = pl.trackIds.splice(oldIndex, 1);
+      pl.trackIds.splice(newIndex, 0, moved);
+      await db.putPlaylist(pl);
+      notifyToast('تم حفظ ترتيب القائمة', 'check');
     });
     return;
   }
@@ -1903,21 +1961,251 @@ function blobToDataUrl(blob) {
   });
 }
 
+// ---------- Device Audio MediaStore Scanner (Android) ----------
+let pendingDeviceScan = false;
+
+async function scanDeviceAudioTracks() {
+  if (!window.SadaAndroid?.scanDeviceAudio) {
+    el.fileImporter.click();
+    return;
+  }
+
+  let raw = '{}';
+  try {
+    raw = window.SadaAndroid.scanDeviceAudio();
+  } catch {
+    notifyToast('تعذر الوصول لصوتيات الجهاز', 'alert');
+    return;
+  }
+
+  let parsed = { needsPermission: false, tracks: [] };
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return;
+  }
+
+  if (parsed.needsPermission) {
+    pendingDeviceScan = true;
+    notifyToast('يرجى السماح بصلاحية الوصول للصوتيات', 'info');
+    return;
+  }
+
+  const discovered = parsed.tracks || [];
+  if (!discovered.length) {
+    notifyToast('لم يتم العثور على ملفات صوتية إضافية في الجهاز', 'info');
+    return;
+  }
+
+  const existingMediaIds = new Set(state.tracks.map((t) => t.mediaId).filter(Boolean));
+  let added = 0;
+
+  for (const item of discovered) {
+    if (existingMediaIds.has(item.mediaId)) continue;
+    const generated = generateProceduralCover(item.title, item.artist);
+    const trackId = `ms_${item.mediaId}`;
+    const track = {
+      id: trackId,
+      mediaId: item.mediaId,
+      title: item.title,
+      artist: item.artist,
+      album: item.album,
+      folder: item.folder || 'ذاكرة الجهاز',
+      format: item.format || 'opus',
+      duration: Number(item.duration) || 0,
+      streamUrl: item.streamUrl,
+      artUrl: item.artUrl,
+      coverDataUrl: generated.dataUrl,
+      accentRgb: hexToRgbString(generated.accentHex),
+      isFavorite: false,
+      playCount: 0,
+      lastPlayedAt: 0,
+      addedAt: Date.now()
+    };
+
+    await db.putTrack(track);
+    if (!state.queueIds.includes(trackId)) {
+      state.queueIds.push(trackId);
+    }
+    added++;
+  }
+
+  if (added > 0) {
+    await db.setMeta('queueIds', state.queueIds);
+    state.tracks = await db.getAllTracks();
+    renderAllViews();
+    notifyToast(`تمت إضافة ${added} ملف صوتي من الجهاز`, 'check');
+  } else {
+    notifyToast('جميع صوتيات الجهاز مضافة مسبقاً', 'info');
+  }
+}
+
+window.__sadaOnPermissionsUpdated = (granted) => {
+  if (granted && pendingDeviceScan) {
+    pendingDeviceScan = false;
+    scanDeviceAudioTracks();
+  }
+};
+
+// ---------- Sleep Timer (15, 30, 60 min + 5s Fade-Out) ----------
+function applyEffectiveVolume(vol) {
+  const clamped = Math.max(0, Math.min(1, vol));
+  audioEl.volume = clamped;
+  if (gainNode) gainNode.gain.value = clamped;
+}
+
+function updateSleepTimerButtonUI() {
+  if (!el.sleepTimerBtn) return;
+  const { endTime } = state.sleepTimer;
+  if (endTime > Date.now()) {
+    const remSec = Math.max(0, Math.ceil((endTime - Date.now()) / 1000));
+    el.sleepTimerBtn.innerHTML = `<span class="btn-inner">${ICONS.moon}<span class="tabular-time">${formatTime(remSec)}</span></span>`;
+    el.sleepTimerBtn.classList.add('is-active-toggle');
+  } else {
+    el.sleepTimerBtn.innerHTML = `<span class="btn-inner">${ICONS.moon}</span>`;
+    el.sleepTimerBtn.classList.remove('is-active-toggle');
+  }
+}
+
+function tickSleepTimer() {
+  const { endTime } = state.sleepTimer;
+  if (!endTime) return;
+
+  const remainingMs = endTime - Date.now();
+  if (remainingMs <= 0) {
+    clearInterval(state.sleepTimer.intervalId);
+    state.sleepTimer.intervalId = null;
+    state.sleepTimer.endTime = 0;
+    state.sleepTimer.durationMinutes = 0;
+    if (state.isPlaying) {
+      pauseCurrent();
+    }
+    applyEffectiveVolume(state.volume);
+    updateSleepTimerButtonUI();
+    notifyToast('انتهى مؤقت النوم وتم إيقاف التشغيل', 'bell');
+    return;
+  }
+
+  // Gradual 5-second audio fade-out before pausing
+  if (remainingMs <= 5000 && state.isPlaying) {
+    const factor = Math.max(0, remainingMs / 5000);
+    applyEffectiveVolume(state.volume * factor);
+  }
+  updateSleepTimerButtonUI();
+}
+
+function startSleepTimer(minutes) {
+  if (state.sleepTimer.intervalId) {
+    clearInterval(state.sleepTimer.intervalId);
+  }
+  state.sleepTimer.durationMinutes = minutes;
+  state.sleepTimer.endTime = Date.now() + minutes * 60 * 1000;
+  applyEffectiveVolume(state.volume);
+  state.sleepTimer.intervalId = setInterval(tickSleepTimer, 250);
+  updateSleepTimerButtonUI();
+  notifyToast(`تم ضبط مؤقت النوم على ${minutes} دقيقة`, 'check');
+}
+
+function cancelSleepTimer(silent = false) {
+  if (state.sleepTimer.intervalId) {
+    clearInterval(state.sleepTimer.intervalId);
+  }
+  state.sleepTimer.intervalId = null;
+  state.sleepTimer.endTime = 0;
+  state.sleepTimer.durationMinutes = 0;
+  applyEffectiveVolume(state.volume);
+  updateSleepTimerButtonUI();
+  if (!silent) notifyToast('تم إلغاء مؤقت النوم', 'info');
+}
+
+function openSleepTimerModal() {
+  openModal('مؤقت النوم التلقائي', (body) => {
+    const active = state.sleepTimer.endTime > Date.now();
+    const remSec = active ? Math.max(0, Math.ceil((state.sleepTimer.endTime - Date.now()) / 1000)) : 0;
+
+    body.innerHTML = `
+      <p class="sleep-timer-status">
+        ${active ? `الوقت المتبقي: ${formatTime(remSec)} • يتلاشى الصوت تلقائياً في آخر 5 ثوانٍ` : 'اختر المدة لإيقاف التشغيل مع تلاشي الصوت تدريجياً'}
+      </p>
+      <div class="sleep-timer-grid">
+        <lg-button data-mins="15" ${state.sleepTimer.durationMinutes === 15 && active ? 'tone="tinted"' : ''}>15 دقيقة</lg-button>
+        <lg-button data-mins="30" ${state.sleepTimer.durationMinutes === 30 && active ? 'tone="tinted"' : ''}>30 دقيقة</lg-button>
+        <lg-button data-mins="60" ${state.sleepTimer.durationMinutes === 60 && active ? 'tone="tinted"' : ''}>60 دقيقة</lg-button>
+      </div>
+      ${active ? '<lg-button id="cancel-sleep-timer-btn">إيقاف المؤقت الحالي</lg-button>' : ''}
+    `;
+
+    body.querySelectorAll('lg-button[data-mins]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const mins = Number(btn.dataset.mins);
+        startSleepTimer(mins);
+        closeModal();
+      });
+    });
+
+    document.getElementById('cancel-sleep-timer-btn')?.addEventListener('click', () => {
+      cancelSleepTimer(false);
+      closeModal();
+    });
+  });
+}
+
+// ---------- Smooth Liquid Glass Tab Fade Transition ----------
+let tabTransitionTimer = null;
+
+function switchTab(targetTab, navButtons, clickedIdx) {
+  if (state.activeTab === targetTab) return;
+  const prevView = document.getElementById(`view-${state.activeTab}`);
+  const nextView = document.getElementById(`view-${targetTab}`);
+  if (!nextView) return;
+
+  state.activeTab = targetTab;
+  navButtons.forEach((b) => b.removeAttribute('aria-current'));
+  navButtons[clickedIdx]?.setAttribute('aria-current', 'page');
+  if (typeof el.mainNavbar.setCurrent === 'function') {
+    el.mainNavbar.setCurrent(clickedIdx);
+  }
+
+  if (tabTransitionTimer) {
+    clearTimeout(tabTransitionTimer);
+    tabTransitionTimer = null;
+  }
+
+  document.querySelectorAll('.tab-view').forEach((v) => {
+    if (v !== prevView && v !== nextView) {
+      v.classList.remove('active', 'is-entering', 'is-leaving');
+    }
+  });
+
+  if (prevView) {
+    prevView.classList.remove('active', 'is-entering');
+    prevView.classList.add('is-leaving');
+  }
+
+  tabTransitionTimer = setTimeout(() => {
+    if (prevView) {
+      prevView.classList.remove('is-leaving');
+    }
+    nextView.classList.add('is-entering');
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        nextView.classList.remove('is-entering');
+        nextView.classList.add('active');
+      });
+    });
+    tabTransitionTimer = null;
+  }, 160);
+}
+
 // ---------- Event Wiring & Initialization ----------
 function setupEventListeners() {
-  // Bottom <lg-navbar> navigation
+  updateSleepTimerButtonUI();
+
+  // Bottom <lg-navbar> navigation with Liquid Glass Fade Transition
   const navButtons = [...el.mainNavbar.querySelectorAll('button[data-tab]')];
   navButtons.forEach((btn, idx) => {
     btn.addEventListener('click', () => {
-      const tab = btn.dataset.tab;
-      state.activeTab = tab;
-      navButtons.forEach((b) => b.removeAttribute('aria-current'));
-      btn.setAttribute('aria-current', 'page');
-      if (typeof el.mainNavbar.setCurrent === 'function') {
-        el.mainNavbar.setCurrent(idx);
-      }
-      document.querySelectorAll('.tab-view').forEach((v) => v.classList.remove('active'));
-      document.getElementById(`view-${tab}`)?.classList.add('active');
+      switchTab(btn.dataset.tab, navButtons, idx);
     });
   });
 
@@ -1949,8 +2237,9 @@ function setupEventListeners() {
     renderSearch();
   });
 
-  // Import buttons
+  // Import & Device Scan buttons
   el.importAudioBtn.addEventListener('click', () => el.fileImporter.click());
+  el.scanDeviceBtn?.addEventListener('click', () => scanDeviceAudioTracks());
   el.fileImporter.addEventListener('change', async (e) => {
     await handleImportedFiles(e.target.files);
     el.fileImporter.value = '';
@@ -2046,11 +2335,12 @@ function setupEventListeners() {
     syncMediaPosition();
   });
 
+  el.sleepTimerBtn?.addEventListener('click', openSleepTimerModal);
+
   el.volumeSlider.addEventListener('input', async (e) => {
     const pct = Number(e.target.value || 100);
     state.volume = Math.max(0, Math.min(1, pct / 100));
-    audioEl.volume = state.volume;
-    if (gainNode) gainNode.gain.value = state.volume;
+    applyEffectiveVolume(state.volume);
     await db.setMeta('volume', state.volume);
   });
 
