@@ -98,6 +98,10 @@ const objectUrlCache = new Map();
 function getTrackAudioUrl(track) {
   if (!track) return '';
   if (track.streamUrl) return track.streamUrl;
+  if (track.contentUri) {
+    const ext = encodeURIComponent(track.format || '');
+    return `https://local-audio/stream?uri=${encodeURIComponent(track.contentUri)}&ext=${ext}`;
+  }
   const key = `aud_${track.id}`;
   if (!objectUrlCache.has(key) && track.audioBlob) {
     objectUrlCache.set(key, URL.createObjectURL(track.audioBlob));
@@ -107,8 +111,8 @@ function getTrackAudioUrl(track) {
 
 function getTrackCoverUrl(track) {
   if (!track) return './icon-512.png';
-  if (track.coverDataUrl) return track.coverDataUrl;
   if (track.artUrl) return track.artUrl;
+  if (track.coverDataUrl) return track.coverDataUrl;
   const key = `cov_${track.id}`;
   if (!objectUrlCache.has(key) && track.coverBlob) {
     objectUrlCache.set(key, URL.createObjectURL(track.coverBlob));
@@ -1961,60 +1965,59 @@ function blobToDataUrl(blob) {
   });
 }
 
-// ---------- Device Audio MediaStore Scanner (Android) ----------
+// ---------- Device Audio Scanner & Bridge Callback (Android) ----------
 let pendingDeviceScan = false;
+let manualScanRequested = false;
 
-async function scanDeviceAudioTracks() {
-  if (!window.SadaAndroid?.scanDeviceAudio) {
-    el.fileImporter.click();
+window.onDeviceAudioScanned = async (jsonList) => {
+  let list = [];
+  if (Array.isArray(jsonList)) {
+    list = jsonList;
+  } else if (typeof jsonList === 'string') {
+    try {
+      list = JSON.parse(jsonList);
+    } catch {
+      list = [];
+    }
+  }
+
+  if (!Array.isArray(list) || !list.length) {
+    if (manualScanRequested) {
+      manualScanRequested = false;
+      notifyToast('لم يتم العثور على ملفات صوتية (5 ثوانٍ فأكثر) على الجهاز', 'info');
+    }
     return;
   }
 
-  let raw = '{}';
-  try {
-    raw = window.SadaAndroid.scanDeviceAudio();
-  } catch {
-    notifyToast('تعذر الوصول لصوتيات الجهاز', 'alert');
-    return;
-  }
-
-  let parsed = { needsPermission: false, tracks: [] };
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    return;
-  }
-
-  if (parsed.needsPermission) {
-    pendingDeviceScan = true;
-    notifyToast('يرجى السماح بصلاحية الوصول للصوتيات', 'info');
-    return;
-  }
-
-  const discovered = parsed.tracks || [];
-  if (!discovered.length) {
-    notifyToast('لم يتم العثور على ملفات صوتية إضافية في الجهاز', 'info');
-    return;
-  }
-
-  const existingMediaIds = new Set(state.tracks.map((t) => t.mediaId).filter(Boolean));
+  const existingById = new Set(state.tracks.map((t) => t.id));
+  const existingByUri = new Set(state.tracks.map((t) => t.contentUri).filter(Boolean));
   let added = 0;
 
-  for (const item of discovered) {
-    if (existingMediaIds.has(item.mediaId)) continue;
-    const generated = generateProceduralCover(item.title, item.artist);
-    const trackId = `ms_${item.mediaId}`;
+  for (const item of list) {
+    if (!item || !item.contentUri) continue;
+    const trackId = String(item.id || `dev_${hashString(item.contentUri)}`);
+    if (existingById.has(trackId) || existingByUri.has(item.contentUri)) continue;
+
+    const ext = item.format || getFileExtension(item.title || item.contentUri);
+    const generated = generateProceduralCover(item.title || 'مقطوعة صوتية', item.artist || 'فنان');
+    const streamUrl =
+      item.streamUrl ||
+      `https://local-audio/stream?uri=${encodeURIComponent(item.contentUri)}&ext=${encodeURIComponent(ext)}`;
+    const artUrl =
+      item.artUrl ||
+      `https://local-audio/art?uri=${encodeURIComponent(item.contentUri)}`;
+
     const track = {
       id: trackId,
-      mediaId: item.mediaId,
-      title: item.title,
-      artist: item.artist,
-      album: item.album,
+      contentUri: item.contentUri,
+      title: item.title || 'مقطوعة صوتية',
+      artist: item.artist || 'فنان غير معروف',
+      album: item.album || 'صوتيات الجهاز',
       folder: item.folder || 'ذاكرة الجهاز',
-      format: item.format || 'opus',
+      format: ext,
       duration: Number(item.duration) || 0,
-      streamUrl: item.streamUrl,
-      artUrl: item.artUrl,
+      streamUrl,
+      artUrl,
       coverDataUrl: generated.dataUrl,
       accentRgb: hexToRgbString(generated.accentHex),
       isFavorite: false,
@@ -2024,6 +2027,8 @@ async function scanDeviceAudioTracks() {
     };
 
     await db.putTrack(track);
+    existingById.add(trackId);
+    existingByUri.add(item.contentUri);
     if (!state.queueIds.includes(trackId)) {
       state.queueIds.push(trackId);
     }
@@ -2034,16 +2039,46 @@ async function scanDeviceAudioTracks() {
     await db.setMeta('queueIds', state.queueIds);
     state.tracks = await db.getAllTracks();
     renderAllViews();
-    notifyToast(`تمت إضافة ${added} ملف صوتي من الجهاز`, 'check');
-  } else {
-    notifyToast('جميع صوتيات الجهاز مضافة مسبقاً', 'info');
+    if (!state.currentTrackId && state.tracks.length > 0) {
+      await loadTrackIntoPlayer(state.tracks[0], false);
+    }
+    notifyToast(`تم العثور على ${list.length} ملف صوتي وإضافة ${added} إلى المكتبة`, 'check');
+  } else if (manualScanRequested) {
+    notifyToast(`تم فحص ${list.length} ملف صوتي — جميعها موجودة بالمكتبة`, 'info');
+  }
+  manualScanRequested = false;
+};
+
+async function scanDeviceAudioTracks() {
+  if (!window.SadaAndroid?.scanDeviceAudio) {
+    el.fileImporter.click();
+    return;
+  }
+
+  manualScanRequested = true;
+  if (window.SadaAndroid.hasAudioPermission && !window.SadaAndroid.hasAudioPermission()) {
+    pendingDeviceScan = true;
+    window.SadaAndroid.requestPermissions();
+    notifyToast('يرجى السماح بصلاحية الوصول للصوتيات', 'info');
+    return;
+  }
+
+  notifyToast('جارٍ مسح ملفات الصوت (.opus / .mp3)...', 'info');
+  try {
+    window.SadaAndroid.scanDeviceAudio();
+  } catch {
+    manualScanRequested = false;
+    notifyToast('تعذر مسح صوتيات الجهاز', 'alert');
   }
 }
 
 window.__sadaOnPermissionsUpdated = (granted) => {
-  if (granted && pendingDeviceScan) {
+  if (granted) {
     pendingDeviceScan = false;
-    scanDeviceAudioTracks();
+    if (window.SadaAndroid?.scanDeviceAudio) {
+      manualScanRequested = true;
+      window.SadaAndroid.scanDeviceAudio();
+    }
   }
 };
 

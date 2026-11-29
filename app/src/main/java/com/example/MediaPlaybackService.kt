@@ -16,6 +16,9 @@ import android.os.Build
 import android.os.IBinder
 import android.util.Base64
 
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicReference
+
 class MediaPlaybackService : Service() {
 
   companion object {
@@ -39,10 +42,18 @@ class MediaPlaybackService : Service() {
     const val EXTRA_POSITION_MS = "positionMs"
     const val EXTRA_SPEED = "speed"
     const val EXTRA_IS_PLAYING = "isPlaying"
-    const val EXTRA_ARTWORK_B64 = "artworkB64"
+
+    @Volatile var isRunning = false
+    @Volatile var isForegroundActive = false
+    private val pendingArtworkBase64 = AtomicReference<String?>("")
+
+    fun setArtworkBase64(dataUrl: String?) {
+      pendingArtworkBase64.set(dataUrl ?: "")
+    }
   }
 
   private lateinit var mediaSession: MediaSession
+  private val artworkExecutor = Executors.newSingleThreadExecutor()
   private var currentTitle = "صدى (Sada)"
   private var currentArtist = "مشغل موسيقى محلي"
   private var currentAlbum = ""
@@ -50,11 +61,12 @@ class MediaPlaybackService : Service() {
   private var currentPositionMs = 0L
   private var currentSpeed = 1f
   private var isPlaying = false
-  private var currentArtwork: Bitmap? = null
-  private var lastArtworkHash = 0
+  @Volatile private var currentArtwork: Bitmap? = null
+  @Volatile private var lastArtworkHash = 0
 
   override fun onCreate() {
     super.onCreate()
+    isRunning = true
     createNotificationChannel()
     mediaSession = MediaSession(this, "SadaMediaSession").apply {
       setCallback(
@@ -73,9 +85,16 @@ class MediaPlaybackService : Service() {
       )
       isActive = true
     }
+    // Satisfy Android's startForegroundService() contract immediately before onStartCommand runs.
+    updateMediaSessionState()
+    postForegroundNotification()
   }
 
   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+    if (!isForegroundActive) {
+      postForegroundNotification()
+    }
+
     when (intent?.action) {
       ACTION_UPDATE -> {
         currentTitle = intent.getStringExtra(EXTRA_TITLE) ?: currentTitle
@@ -86,16 +105,28 @@ class MediaPlaybackService : Service() {
         currentSpeed = intent.getFloatExtra(EXTRA_SPEED, currentSpeed)
         isPlaying = intent.getBooleanExtra(EXTRA_IS_PLAYING, isPlaying)
 
-        val artB64 = intent.getStringExtra(EXTRA_ARTWORK_B64)
+        updateMediaSessionState()
+        postForegroundNotification()
+
+        val artB64 = pendingArtworkBase64.get()
         if (!artB64.isNullOrBlank()) {
           val hash = artB64.hashCode()
           if (hash != lastArtworkHash) {
             lastArtworkHash = hash
-            currentArtwork = decodeScaledBitmap(artB64)
+            artworkExecutor.execute {
+              val decoded = decodeScaledBitmap(artB64)
+              if (decoded != null) {
+                currentArtwork = decoded
+                android.os.Handler(mainLooper).post {
+                  if (isRunning) {
+                    updateMediaSessionState()
+                    postForegroundNotification()
+                  }
+                }
+              }
+            }
           }
         }
-        updateMediaSessionState()
-        postForegroundNotification()
       }
       ACTION_CMD_TOGGLE -> dispatchCommand("toggle")
       ACTION_CMD_NEXT -> dispatchCommand("next")
@@ -105,8 +136,13 @@ class MediaPlaybackService : Service() {
         stopForegroundCompat()
         stopSelf()
       }
+      null -> {
+        // Guard against unexpected null-intent restart
+        stopForegroundCompat()
+        stopSelf()
+      }
     }
-    return START_STICKY
+    return START_NOT_STICKY
   }
 
   private fun dispatchCommand(cmd: String) {
@@ -212,14 +248,19 @@ class MediaPlaybackService : Service() {
       )
 
     val notification = builder.build()
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-      startForeground(
-        NOTIFICATION_ID,
-        notification,
-        ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK,
-      )
-    } else {
-      startForeground(NOTIFICATION_ID, notification)
+    try {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        startForeground(
+          NOTIFICATION_ID,
+          notification,
+          ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK,
+        )
+      } else {
+        startForeground(NOTIFICATION_ID, notification)
+      }
+      isForegroundActive = true
+    } catch (_: Exception) {
+      isForegroundActive = false
     }
   }
 
@@ -268,6 +309,7 @@ class MediaPlaybackService : Service() {
   }
 
   private fun stopForegroundCompat() {
+    isForegroundActive = false
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
       stopForeground(STOP_FOREGROUND_REMOVE)
     } else {
@@ -275,7 +317,18 @@ class MediaPlaybackService : Service() {
     }
   }
 
+  override fun onTaskRemoved(rootIntent: Intent?) {
+    if (!isPlaying) {
+      stopForegroundCompat()
+      stopSelf()
+    }
+    super.onTaskRemoved(rootIntent)
+  }
+
   override fun onDestroy() {
+    isRunning = false
+    isForegroundActive = false
+    artworkExecutor.shutdownNow()
     mediaSession.release()
     super.onDestroy()
   }

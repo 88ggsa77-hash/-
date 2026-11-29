@@ -11,13 +11,16 @@ import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Color as AndroidColor
+import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
 import android.provider.MediaStore
+import android.provider.OpenableColumns
 import android.util.Size
 import android.webkit.JavascriptInterface
 import android.webkit.ServiceWorkerClient
@@ -56,8 +59,11 @@ import androidx.core.content.ContextCompat
 import com.example.ui.theme.MyApplicationTheme
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileInputStream
 import java.io.IOException
 import java.io.InputStream
+import java.util.concurrent.Executors
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -66,12 +72,19 @@ class MainActivity : ComponentActivity() {
   companion object {
     private const val LOCAL_HOST = "sada.app"
     private const val LOCAL_ORIGIN = "https://$LOCAL_HOST"
+    private const val LOCAL_AUDIO_HOST = "local-audio"
+    private const val LOCAL_AUDIO_ORIGIN = "https://$LOCAL_AUDIO_HOST"
     private const val START_URL = "$LOCAL_ORIGIN/index.html"
+    private const val MIN_DURATION_MS = 5000L
+    private val SUPPORTED_AUDIO_EXTS = setOf("opus", "mp3", "m4a", "wav", "ogg", "flac", "aac")
   }
 
   private var webViewRef: WebView? = null
   private var filePathCallback: ValueCallback<Array<Uri>>? = null
   private var isAudioActivelyPlaying = false
+  private var isWebPageReady = false
+  @Volatile private var lastScannedJson: String = "[]"
+  private val scanExecutor = Executors.newSingleThreadExecutor()
 
   private val fileChooserLauncher =
     registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
@@ -103,11 +116,14 @@ class MainActivity : ComponentActivity() {
     }
 
   private val runtimePermissionsLauncher =
-    registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { results ->
+    registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { _ ->
       val audioGranted = hasAudioPermission()
       val js =
         "window.__sadaOnPermissionsUpdated && window.__sadaOnPermissionsUpdated(${audioGranted});"
       webViewRef?.post { webViewRef?.evaluateJavascript(js, null) }
+      if (audioGranted && isWebPageReady) {
+        triggerAsyncAudioScan()
+      }
     }
 
   private val mediaControlReceiver =
@@ -214,22 +230,26 @@ class MainActivity : ComponentActivity() {
 
   private fun interceptLocalRequest(request: WebResourceRequest): WebResourceResponse? {
     val uri = request.url
+
+    // Intercept https://local-audio/... streams directly from contentUri or local File
+    if (uri.scheme == "https" && uri.host == LOCAL_AUDIO_HOST) {
+      val path = uri.path?.removePrefix("/") ?: ""
+      if (path.startsWith("art")) {
+        val targetUriStr = uri.getQueryParameter("uri")
+        val albumId = uri.getQueryParameter("albumId")?.toLongOrNull()
+        return serveLocalAudioArt(targetUriStr, albumId)
+      }
+      val targetUriStr = uri.getQueryParameter("uri")
+      val extHint = uri.getQueryParameter("ext") ?: ""
+      if (!targetUriStr.isNullOrBlank()) {
+        return serveContentUriAudioStream(targetUriStr, extHint, request.requestHeaders)
+      }
+      return null
+    }
+
     if (uri.scheme != "https" || uri.host != LOCAL_HOST) return null
     var path = uri.path?.removePrefix("/") ?: "index.html"
     if (path.isBlank()) path = "index.html"
-
-    // Serve MediaStore device audio stream with HTTP Range support for seeking
-    if (path.startsWith("device-audio/")) {
-      val idPart = path.removePrefix("device-audio/")
-      val mediaId = idPart.toLongOrNull() ?: return null
-      return serveDeviceAudioStream(mediaId, request.requestHeaders)
-    }
-
-    // Serve MediaStore album artwork thumbnail
-    if (path.startsWith("device-art/")) {
-      val albumId = path.removePrefix("device-art/").toLongOrNull()
-      return serveDeviceAlbumArt(albumId)
-    }
 
     return try {
       val inputStream = assets.open(path)
@@ -245,48 +265,76 @@ class MainActivity : ComponentActivity() {
     }
   }
 
-  private fun serveDeviceAudioStream(
-    mediaId: Long,
+  private fun mimeFromExtension(ext: String, fallback: String? = null): String {
+    return when (ext.lowercase()) {
+      "opus" -> "audio/ogg; codecs=opus"
+      "ogg" -> "audio/ogg"
+      "mp3" -> "audio/mpeg"
+      "m4a", "aac" -> "audio/mp4"
+      "flac" -> "audio/flac"
+      "wav" -> "audio/wav"
+      else -> fallback ?: "audio/ogg; codecs=opus"
+    }
+  }
+
+  private fun serveContentUriAudioStream(
+    targetUriStr: String,
+    extHint: String,
     requestHeaders: Map<String, String>?,
   ): WebResourceResponse? {
-    val contentUri =
-      ContentUris.withAppendedId(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, mediaId)
-    var mimeType = contentResolver.getType(contentUri) ?: "audio/ogg; codecs=opus"
+    val targetUri = Uri.parse(targetUriStr)
     var displayName = ""
     var fileSize = -1L
+    var resolvedMime: String? = null
 
-    contentResolver
-      .query(
-        contentUri,
-        arrayOf(MediaStore.Audio.Media.DISPLAY_NAME, MediaStore.Audio.Media.SIZE),
-        null,
-        null,
-        null,
-      )
-      ?.use { cursor ->
-        if (cursor.moveToFirst()) {
-          displayName = cursor.getString(0) ?: ""
-          fileSize = cursor.getLong(1)
-        }
+    if (targetUri.scheme == "file") {
+      val file = targetUri.path?.let { File(it) } ?: return null
+      if (!file.exists() || !file.canRead()) return null
+      displayName = file.name
+      fileSize = file.length()
+    } else {
+      resolvedMime = contentResolver.getType(targetUri)
+      try {
+        contentResolver
+          .query(
+            targetUri,
+            arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
+            null,
+            null,
+            null,
+          )
+          ?.use { cursor ->
+            if (cursor.moveToFirst()) {
+              displayName = cursor.getString(0) ?: ""
+              if (!cursor.isNull(1)) fileSize = cursor.getLong(1)
+            }
+          }
+      } catch (_: Exception) {
+        // Fallback below if provider doesn't support OpenableColumns
       }
-
-    if (displayName.endsWith(".opus", ignoreCase = true)) {
-      mimeType = "audio/ogg; codecs=opus"
-    } else if (displayName.endsWith(".mp3", ignoreCase = true)) {
-      mimeType = "audio/mpeg"
-    } else if (displayName.endsWith(".m4a", ignoreCase = true)) {
-      mimeType = "audio/mp4"
-    } else if (displayName.endsWith(".flac", ignoreCase = true)) {
-      mimeType = "audio/flac"
-    } else if (displayName.endsWith(".wav", ignoreCase = true)) {
-      mimeType = "audio/wav"
+      if (fileSize <= 0) {
+        try {
+          contentResolver.openAssetFileDescriptor(targetUri, "r")?.use { afd ->
+            if (afd.length > 0) fileSize = afd.length
+          }
+        } catch (_: Exception) {}
+      }
     }
 
+    val ext =
+      extHint.ifBlank { displayName.substringAfterLast('.', "").lowercase() }
+    val mimeType = mimeFromExtension(ext, resolvedMime)
     val rangeHeader =
       requestHeaders?.entries?.firstOrNull { it.key.equals("Range", ignoreCase = true) }?.value
 
     return try {
-      val rawStream = contentResolver.openInputStream(contentUri) ?: return null
+      val rawStream: InputStream =
+        if (targetUri.scheme == "file") {
+          FileInputStream(File(targetUri.path!!))
+        } else {
+          contentResolver.openInputStream(targetUri) ?: return null
+        }
+
       if (!rangeHeader.isNullOrBlank() && rangeHeader.startsWith("bytes=") && fileSize > 0) {
         val parts = rangeHeader.removePrefix("bytes=").split("-")
         val start = parts.getOrNull(0)?.toLongOrNull() ?: 0L
@@ -353,8 +401,37 @@ class MainActivity : ComponentActivity() {
     }
   }
 
-  private fun serveDeviceAlbumArt(albumId: Long?): WebResourceResponse? {
-    if (albumId != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+  private fun serveLocalAudioArt(targetUriStr: String?, albumId: Long?): WebResourceResponse? {
+    if (!targetUriStr.isNullOrBlank()) {
+      val retriever = MediaMetadataRetriever()
+      try {
+        val parsed = Uri.parse(targetUriStr)
+        if (parsed.scheme == "file" && parsed.path != null) {
+          retriever.setDataSource(parsed.path)
+        } else {
+          retriever.setDataSource(this, parsed)
+        }
+        val pic = retriever.embeddedPicture
+        if (pic != null && pic.isNotEmpty()) {
+          return WebResourceResponse(
+            "image/jpeg",
+            null,
+            200,
+            "OK",
+            mapOf("Access-Control-Allow-Origin" to "*"),
+            ByteArrayInputStream(pic),
+          )
+        }
+      } catch (_: Exception) {
+        // Fallback below
+      } finally {
+        try {
+          retriever.release()
+        } catch (_: Exception) {}
+      }
+    }
+
+    if (albumId != null && albumId > 0 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
       try {
         val albumUri =
           ContentUris.withAppendedId(MediaStore.Audio.Albums.EXTERNAL_CONTENT_URI, albumId)
@@ -370,9 +447,10 @@ class MainActivity : ComponentActivity() {
           ByteArrayInputStream(out.toByteArray()),
         )
       } catch (_: Exception) {
-        // Fallback to app icon if album has no embedded art
+        // Fallback to icon
       }
     }
+
     return try {
       WebResourceResponse(
         "image/png",
@@ -426,6 +504,314 @@ class MainActivity : ComponentActivity() {
     }
   }
 
+  // ---------- Comprehensive Device Audio Scanner (.opus, .mp3, .m4a, .wav, .ogg, .flac) ----------
+  private fun triggerAsyncAudioScan() {
+    if (!hasAudioPermission()) return
+    scanExecutor.execute {
+      val tracksArray = queryAllDeviceAudioTracks()
+      val jsonStr = tracksArray.toString()
+      lastScannedJson = jsonStr
+      val quoted = JSONObject.quote(jsonStr)
+      val js =
+        "window.onDeviceAudioScanned && window.onDeviceAudioScanned(JSON.parse($quoted));"
+      webViewRef?.post { webViewRef?.evaluateJavascript(js, null) }
+    }
+  }
+
+  private fun queryAllDeviceAudioTracks(): JSONArray {
+    val tracksArray = JSONArray()
+    val seenKeys = HashSet<String>()
+
+    // 1. MediaStore.Audio.Media.EXTERNAL_CONTENT_URI (without IS_MUSIC restriction so .opus/.ogg show up)
+    queryMediaStoreAudio(tracksArray, seenKeys)
+
+    // 2. MediaStore.Files (catches unindexed .opus/.ogg files in Downloads/Messaging folders)
+    queryMediaStoreFiles(tracksArray, seenKeys)
+
+    // 3. Common storage directories fallback (Music, Download, Documents, Podcasts, Audiobooks, Recordings)
+    queryCommonStorageDirectories(tracksArray, seenKeys)
+
+    return tracksArray
+  }
+
+  private fun queryMediaStoreAudio(tracksArray: JSONArray, seenKeys: MutableSet<String>) {
+    val projection =
+      arrayOf(
+        MediaStore.Audio.Media._ID,
+        MediaStore.Audio.Media.TITLE,
+        MediaStore.Audio.Media.ARTIST,
+        MediaStore.Audio.Media.ALBUM,
+        MediaStore.Audio.Media.ALBUM_ID,
+        MediaStore.Audio.Media.DURATION,
+        MediaStore.Audio.Media.DISPLAY_NAME,
+        MediaStore.Audio.Media.DATA,
+      )
+    val sortOrder = "${MediaStore.Audio.Media.DATE_ADDED} DESC"
+
+    try {
+      contentResolver
+        .query(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, projection, null, null, sortOrder)
+        ?.use { cursor ->
+          val idCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media._ID)
+          val titleCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.TITLE)
+          val artistCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.ARTIST)
+          val albumCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.ALBUM)
+          val albumIdCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.ALBUM_ID)
+          val durCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DURATION)
+          val nameCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DISPLAY_NAME)
+          val dataCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DATA)
+
+          while (cursor.moveToNext()) {
+            val id = cursor.getLong(idCol)
+            val displayName = cursor.getString(nameCol) ?: ""
+            val rawPath = cursor.getString(dataCol) ?: ""
+            val ext =
+              displayName.substringAfterLast('.', rawPath.substringAfterLast('.', "")).lowercase()
+            if (ext !in SUPPORTED_AUDIO_EXTS) continue
+
+            val contentUri =
+              ContentUris.withAppendedId(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, id).toString()
+            var durationMs = cursor.getLong(durCol)
+            var title = cursor.getString(titleCol)?.takeIf { it.isNotBlank() } ?: ""
+            var artist = cursor.getString(artistCol)?.takeIf { it.isNotBlank() && it != "<unknown>" } ?: ""
+            var album = cursor.getString(albumCol)?.takeIf { it.isNotBlank() && it != "<unknown>" } ?: ""
+
+            if (durationMs <= 0L) {
+              val probed = probeWithMetadataRetriever(Uri.parse(contentUri))
+              durationMs = probed.durationMs
+              if (title.isBlank()) title = probed.title
+              if (artist.isBlank()) artist = probed.artist
+              if (album.isBlank()) album = probed.album
+            }
+
+            if (durationMs in 1 until MIN_DURATION_MS) continue
+
+            val dedupKey = rawPath.ifBlank { contentUri }
+            if (!seenKeys.add(dedupKey)) continue
+
+            val albumId = cursor.getLong(albumIdCol)
+            val folder =
+              rawPath.substringBeforeLast('/', "").substringAfterLast('/', "ذاكرة الجهاز")
+
+            tracksArray.put(
+              buildTrackJson(
+                id = "ms_$id",
+                title = title.ifBlank { displayName.substringBeforeLast('.') },
+                artist = artist.ifBlank { "فنان غير معروف" },
+                album = album.ifBlank { "صوتيات الجهاز" },
+                durationSec = durationMs / 1000.0,
+                contentUri = contentUri,
+                ext = ext,
+                folder = folder.ifBlank { "ذاكرة الجهاز" },
+                albumId = albumId,
+              )
+            )
+          }
+        }
+    } catch (_: Exception) {
+      // Continue to MediaStore.Files & directory scan
+    }
+  }
+
+  private fun queryMediaStoreFiles(tracksArray: JSONArray, seenKeys: MutableSet<String>) {
+    val filesUri = MediaStore.Files.getContentUri("external")
+    val projection =
+      arrayOf(
+        MediaStore.Files.FileColumns._ID,
+        MediaStore.Files.FileColumns.DISPLAY_NAME,
+        MediaStore.Files.FileColumns.DATA,
+        MediaStore.Files.FileColumns.TITLE,
+      )
+    val selection =
+      "(" +
+        "${MediaStore.Files.FileColumns.DISPLAY_NAME} LIKE '%.opus' OR " +
+        "${MediaStore.Files.FileColumns.DISPLAY_NAME} LIKE '%.ogg' OR " +
+        "${MediaStore.Files.FileColumns.DISPLAY_NAME} LIKE '%.mp3' OR " +
+        "${MediaStore.Files.FileColumns.DISPLAY_NAME} LIKE '%.m4a' OR " +
+        "${MediaStore.Files.FileColumns.DISPLAY_NAME} LIKE '%.wav' OR " +
+        "${MediaStore.Files.FileColumns.DISPLAY_NAME} LIKE '%.flac'" +
+        ")"
+
+    try {
+      contentResolver.query(filesUri, projection, selection, null, null)?.use { cursor ->
+        val idCol = cursor.getColumnIndexOrThrow(MediaStore.Files.FileColumns._ID)
+        val nameCol = cursor.getColumnIndexOrThrow(MediaStore.Files.FileColumns.DISPLAY_NAME)
+        val dataCol = cursor.getColumnIndexOrThrow(MediaStore.Files.FileColumns.DATA)
+        val titleCol = cursor.getColumnIndexOrThrow(MediaStore.Files.FileColumns.TITLE)
+
+        while (cursor.moveToNext()) {
+          val id = cursor.getLong(idCol)
+          val displayName = cursor.getString(nameCol) ?: ""
+          val rawPath = cursor.getString(dataCol) ?: ""
+          val ext =
+            displayName.substringAfterLast('.', rawPath.substringAfterLast('.', "")).lowercase()
+          if (ext !in SUPPORTED_AUDIO_EXTS) continue
+
+          val contentUri = ContentUris.withAppendedId(filesUri, id).toString()
+          val dedupKey = rawPath.ifBlank { contentUri }
+          if (seenKeys.contains(dedupKey)) continue
+
+          val probed = probeWithMetadataRetriever(Uri.parse(contentUri), rawPath)
+          if (probed.durationMs in 1 until MIN_DURATION_MS) continue
+          if (!seenKeys.add(dedupKey)) continue
+
+          val fallbackTitle =
+            cursor.getString(titleCol)?.takeIf { it.isNotBlank() }
+              ?: displayName.substringBeforeLast('.')
+          val folder =
+            rawPath.substringBeforeLast('/', "").substringAfterLast('/', "ملفات الجهاز")
+
+          tracksArray.put(
+            buildTrackJson(
+              id = "msf_$id",
+              title = probed.title.ifBlank { fallbackTitle },
+              artist = probed.artist.ifBlank { "فنان غير معروف" },
+              album = probed.album.ifBlank { "صوتيات الجهاز" },
+              durationSec = probed.durationMs / 1000.0,
+              contentUri = contentUri,
+              ext = ext,
+              folder = folder.ifBlank { "ملفات الجهاز" },
+              albumId = 0L,
+            )
+          )
+        }
+      }
+    } catch (_: Exception) {
+      // Continue to direct storage scan
+    }
+  }
+
+  private fun queryCommonStorageDirectories(tracksArray: JSONArray, seenKeys: MutableSet<String>) {
+    val roots = mutableListOf<File>()
+    val extStorage = Environment.getExternalStorageDirectory()
+    if (extStorage != null) {
+      listOf(
+          Environment.DIRECTORY_MUSIC,
+          Environment.DIRECTORY_DOWNLOADS,
+          Environment.DIRECTORY_DOCUMENTS,
+          Environment.DIRECTORY_PODCASTS,
+          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) Environment.DIRECTORY_AUDIOBOOKS
+          else "Audiobooks",
+          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) Environment.DIRECTORY_RECORDINGS
+          else "Recordings",
+          "Audio",
+          "WhatsApp/Media/WhatsApp Audio",
+          "Android/media/com.whatsapp/WhatsApp/Media/WhatsApp Audio",
+          "Telegram/Telegram Audio",
+        )
+        .forEach { rel ->
+          val dir = File(extStorage, rel)
+          if (dir.exists() && dir.isDirectory && dir.canRead()) {
+            roots.add(dir)
+          }
+        }
+    }
+
+    for (root in roots) {
+      walkAudioDirectory(root, depth = 0, maxDepth = 4, tracksArray = tracksArray, seenKeys = seenKeys)
+    }
+  }
+
+  private fun walkAudioDirectory(
+    dir: File,
+    depth: Int,
+    maxDepth: Int,
+    tracksArray: JSONArray,
+    seenKeys: MutableSet<String>,
+  ) {
+    if (depth > maxDepth) return
+    val children = dir.listFiles() ?: return
+    for (child in children) {
+      if (child.isDirectory) {
+        if (!child.name.startsWith(".")) {
+          walkAudioDirectory(child, depth + 1, maxDepth, tracksArray, seenKeys)
+        }
+      } else if (child.isFile && child.canRead()) {
+        val ext = child.extension.lowercase()
+        if (ext !in SUPPORTED_AUDIO_EXTS) continue
+        val path = child.absolutePath
+        if (seenKeys.contains(path)) continue
+
+        val fileUri = Uri.fromFile(child)
+        val probed = probeWithMetadataRetriever(fileUri, path)
+        if (probed.durationMs in 1 until MIN_DURATION_MS) continue
+        if (!seenKeys.add(path)) continue
+
+        tracksArray.put(
+          buildTrackJson(
+            id = "fs_${path.hashCode().toUInt()}",
+            title = probed.title.ifBlank { child.nameWithoutExtension },
+            artist = probed.artist.ifBlank { "فنان غير معروف" },
+            album = probed.album.ifBlank { child.parentFile?.name ?: "صوتيات الجهاز" },
+            durationSec = probed.durationMs / 1000.0,
+            contentUri = fileUri.toString(),
+            ext = ext,
+            folder = child.parentFile?.name ?: "ذاكرة الجهاز",
+            albumId = 0L,
+          )
+        )
+      }
+    }
+  }
+
+  private data class ProbedAudioMeta(
+    val title: String = "",
+    val artist: String = "",
+    val album: String = "",
+    val durationMs: Long = 0L,
+  )
+
+  private fun probeWithMetadataRetriever(uri: Uri, filePath: String? = null): ProbedAudioMeta {
+    val retriever = MediaMetadataRetriever()
+    return try {
+      if (!filePath.isNullOrBlank() && File(filePath).canRead()) {
+        retriever.setDataSource(filePath)
+      } else if (uri.scheme == "file" && uri.path != null) {
+        retriever.setDataSource(uri.path)
+      } else {
+        retriever.setDataSource(this, uri)
+      }
+      val title = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_TITLE) ?: ""
+      val artist = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST) ?: ""
+      val album = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUM) ?: ""
+      val durMs =
+        retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull()
+          ?: 0L
+      ProbedAudioMeta(title = title, artist = artist, album = album, durationMs = durMs)
+    } catch (_: Exception) {
+      ProbedAudioMeta()
+    } finally {
+      try {
+        retriever.release()
+      } catch (_: Exception) {}
+    }
+  }
+
+  private fun buildTrackJson(
+    id: String,
+    title: String,
+    artist: String,
+    album: String,
+    durationSec: Double,
+    contentUri: String,
+    ext: String,
+    folder: String,
+    albumId: Long,
+  ): JSONObject {
+    val encodedUri = Uri.encode(contentUri)
+    return JSONObject()
+      .put("id", id)
+      .put("title", title)
+      .put("artist", artist)
+      .put("album", album)
+      .put("duration", durationSec)
+      .put("contentUri", contentUri)
+      .put("format", ext)
+      .put("folder", folder)
+      .put("streamUrl", "$LOCAL_AUDIO_ORIGIN/stream?uri=$encodedUri&ext=$ext")
+      .put("artUrl", "$LOCAL_AUDIO_ORIGIN/art?uri=$encodedUri&albumId=$albumId")
+  }
+
   inner class SadaAndroidBridge {
     @JavascriptInterface
     fun updatePlaybackState(
@@ -439,6 +825,13 @@ class MainActivity : ComponentActivity() {
       artworkDataUrl: String,
     ) {
       isAudioActivelyPlaying = isPlaying
+      MediaPlaybackService.setArtworkBase64(artworkDataUrl)
+
+      // Do not launch a foreground service when nothing is playing and the service isn't running.
+      if (!isPlaying && !MediaPlaybackService.isRunning) {
+        return
+      }
+
       val intent =
         Intent(this@MainActivity, MediaPlaybackService::class.java).apply {
           action = MediaPlaybackService.ACTION_UPDATE
@@ -449,12 +842,17 @@ class MainActivity : ComponentActivity() {
           putExtra(MediaPlaybackService.EXTRA_POSITION_MS, positionMs)
           putExtra(MediaPlaybackService.EXTRA_SPEED, speed)
           putExtra(MediaPlaybackService.EXTRA_IS_PLAYING, isPlaying)
-          putExtra(MediaPlaybackService.EXTRA_ARTWORK_B64, artworkDataUrl)
         }
-      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-        ContextCompat.startForegroundService(this@MainActivity, intent)
-      } else {
-        startService(intent)
+      try {
+        if (MediaPlaybackService.isRunning && MediaPlaybackService.isForegroundActive) {
+          startService(intent)
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+          ContextCompat.startForegroundService(this@MainActivity, intent)
+        } else {
+          startService(intent)
+        }
+      } catch (_: Exception) {
+        // Ignore OS background foreground-service restrictions if triggered while backgrounded
       }
     }
 
@@ -480,83 +878,12 @@ class MainActivity : ComponentActivity() {
 
     @JavascriptInterface
     fun scanDeviceAudio(): String {
-      val result = JSONObject()
       if (!this@MainActivity.hasAudioPermission()) {
         runOnUiThread { requestStartupPermissions() }
-        result.put("needsPermission", true)
-        result.put("tracks", JSONArray())
-        return result.toString()
+        return "[]"
       }
-
-      val tracksArray = JSONArray()
-      val projection =
-        arrayOf(
-          MediaStore.Audio.Media._ID,
-          MediaStore.Audio.Media.TITLE,
-          MediaStore.Audio.Media.ARTIST,
-          MediaStore.Audio.Media.ALBUM,
-          MediaStore.Audio.Media.ALBUM_ID,
-          MediaStore.Audio.Media.DURATION,
-          MediaStore.Audio.Media.DISPLAY_NAME,
-          MediaStore.Audio.Media.DATA,
-        )
-      val selection =
-        "${MediaStore.Audio.Media.IS_MUSIC} != 0 OR ${MediaStore.Audio.Media.DISPLAY_NAME} LIKE '%.opus' OR ${MediaStore.Audio.Media.DISPLAY_NAME} LIKE '%.ogg'"
-      val sortOrder = "${MediaStore.Audio.Media.DATE_ADDED} DESC"
-
-      try {
-        contentResolver
-          .query(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, projection, selection, null, sortOrder)
-          ?.use { cursor ->
-            val idCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media._ID)
-            val titleCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.TITLE)
-            val artistCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.ARTIST)
-            val albumCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.ALBUM)
-            val albumIdCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.ALBUM_ID)
-            val durCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DURATION)
-            val nameCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DISPLAY_NAME)
-            val dataCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DATA)
-
-            while (cursor.moveToNext()) {
-              val id = cursor.getLong(idCol)
-              val displayName = cursor.getString(nameCol) ?: ""
-              val ext = displayName.substringAfterLast('.', "audio").lowercase()
-              if (ext !in setOf("opus", "mp3", "m4a", "wav", "ogg", "flac", "aac")) continue
-
-              val title = cursor.getString(titleCol)?.takeIf { it.isNotBlank() } ?: displayName
-              val artist =
-                cursor.getString(artistCol)?.takeIf { it.isNotBlank() && it != "<unknown>" }
-                  ?: "فنان غير معروف"
-              val album =
-                cursor.getString(albumCol)?.takeIf { it.isNotBlank() && it != "<unknown>" }
-                  ?: "صوتيات الجهاز"
-              val albumId = cursor.getLong(albumIdCol)
-              val durationSec = (cursor.getLong(durCol) / 1000.0)
-              val rawPath = cursor.getString(dataCol) ?: ""
-              val folder =
-                rawPath.substringBeforeLast('/', "").substringAfterLast('/', "ذاكرة الجهاز")
-
-              val obj =
-                JSONObject()
-                  .put("mediaId", id)
-                  .put("title", title)
-                  .put("artist", artist)
-                  .put("album", album)
-                  .put("folder", folder.ifBlank { "ذاكرة الجهاز" })
-                  .put("format", ext)
-                  .put("duration", durationSec)
-                  .put("streamUrl", "$LOCAL_ORIGIN/device-audio/$id")
-                  .put("artUrl", "$LOCAL_ORIGIN/device-art/$albumId")
-              tracksArray.put(obj)
-            }
-          }
-      } catch (_: Exception) {
-        // Return any collected tracks safely
-      }
-
-      result.put("needsPermission", false)
-      result.put("tracks", tracksArray)
-      return result.toString()
+      triggerAsyncAudioScan()
+      return lastScannedJson
     }
   }
 
@@ -622,7 +949,11 @@ class MainActivity : ComponentActivity() {
                 override fun onPageFinished(view: WebView?, url: String?) {
                   super.onPageFinished(view, url)
                   pageLoaded = true
+                  isWebPageReady = true
                   onInjectInsets(topDp, bottomDp)
+                  if (hasAudioPermission()) {
+                    triggerAsyncAudioScan()
+                  }
                 }
               }
 
@@ -693,6 +1024,12 @@ class MainActivity : ComponentActivity() {
     try {
       unregisterReceiver(mediaControlReceiver)
     } catch (_: Exception) {}
+    if (!isAudioActivelyPlaying && MediaPlaybackService.isRunning) {
+      try {
+        stopService(Intent(this, MediaPlaybackService::class.java))
+      } catch (_: Exception) {}
+    }
+    scanExecutor.shutdownNow()
     webViewRef?.destroy()
     webViewRef = null
     super.onDestroy()
